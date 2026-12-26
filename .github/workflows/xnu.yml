@@ -16,10 +16,13 @@ on:
         description: make -k (collect all compile errors in one run)
         default: "true"
       runner:
-        description: runner label (macos-15 = arm64, macos-15-intel when arm64 capacity is short)
-        default: macos-15
+        description: runner label (macos-15-intel recommended; macos-15 = arm64)
+        default: macos-15-intel
+      cmdline:
+        description: XNU boot-args packed into the boot image (empty = whyred iOS root defaults)
+        default: ""
   push:
-    branches: [main]
+    branches: [main, whyred]
     paths:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
@@ -47,7 +50,7 @@ jobs:
   build:
     # macos-14 still ships Xcode 15.x: its iig matches the xnu-8796 IORPC ABI
     # (Xcode 16's iig emits IORPC.kernelContent, which this xnu lacks)
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -156,3 +159,76 @@ jobs:
           name: xnu-kernel
           path: out/
           if-no-files-found: warn
+
+  # Second zip of a completed build: a flashable boot image packed from the
+  # kernel artifact. Like the reference whyred workflow, every CI run
+  # publishes the ready-to-boot image next to the raw kernel.
+  package:
+    name: boot image
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: xnu-kernel
+          path: xnu/out
+
+      - name: Install packaging toolchain
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update -qq -o Acquire::Retries=3
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu mkbootimg cpio gzip
+          aarch64-linux-gnu-gcc --version | head -1
+          mkbootimg --help >/dev/null
+
+      - name: Build the boot image
+        env:
+          # The payload lives inside the ADT; no extra RAM disk is needed for
+          # the root-on-eMMC image. Override via the workflow_dispatch cmdline
+          # input, e.g. to switch to the SD card root (sweetsd=1).
+          WHYRED_BOOT_CMDLINE: ${{ inputs.cmdline }}
+        run: |
+          set -euo pipefail
+          cfg=$(printf '%s' "${{ env.KERNEL_CONFIG }}" | tr '[:upper:]' '[:lower:]')
+          mach=$(printf '%s' "${{ env.MACHINE_CONFIG }}" | tr '[:upper:]' '[:lower:]')
+          KERNEL="xnu/out/kernel.$cfg.$mach"
+          test -f "$KERNEL" || { echo "::error::no kernel $KERNEL in the artifact"; ls -lR xnu/out; exit 1; }
+
+          default_cmdline="debug=0xc serial=3 cpus=4 keepsyms=1 -noprogress rd=emmcroot0 emmcroot=userdata emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1 wdt=-1 sweetcpufreq=0 sweetbattery=2 panicreset=60 sweetusb=2 sweetfb_native=1 sweetkeys=1 sweetsyna=2 sweetfb_noconsole=1 sweetfb_hz=30 topaz_inject=/usr/lib/whyred_ui.dylib,*app,backboardd modem=1 wifi=1 wifi_smmu=2 adsp=1"
+          CMDLINE="${WHYRED_BOOT_CMDLINE:-$default_cmdline}" bash whyred/mkboot.sh "$KERNEL" none
+
+          mkdir -p dist
+          cp whyred/out/xnu-boot.img dist/shim-boot.img
+          cp whyred/out/whyred.adt dist/whyred.adt
+          (cd dist && sha256sum shim-boot.img whyred.adt > SHA256SUMS)
+          cat > dist/FLASH.txt <<EOF
+          whyred XNU boot image (fastboot boot only; does not write any partition)
+          ======================================================================
+          kernel: $KERNEL
+          boot-args: ${WHYRED_BOOT_CMDLINE:-$default_cmdline}
+
+          fastboot boot shim-boot.img
+          EOF
+          ls -l dist
+
+      - name: Summary
+        run: |
+          {
+            echo "### whyred boot image"
+            echo
+            echo "| file | size | sha256 |"
+            echo "| --- | --- | --- |"
+            for f in dist/shim-boot.img dist/whyred.adt; do
+              echo "| $(basename "$f") | $(stat -c%s "$f") B | $(sha256sum "$f" | cut -d' ' -f1) |"
+            done
+            echo
+            echo "Kernel artifact: \`xnu-kernel\`. Boot image artifact: \`whyred-boot-img\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: whyred-boot-img
+          path: dist/
+          if-no-files-found: error

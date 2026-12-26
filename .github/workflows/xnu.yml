@@ -22,7 +22,7 @@ on:
         description: XNU boot-args packed into the boot image (empty = whyred iOS root defaults)
         default: ""
   push:
-    branches: [main, whyred]
+    branches: [main, whyred, add-boot-image-workflow]
     paths:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
